@@ -1,0 +1,187 @@
+-- ===================================================================
+-- Skrip Penerjemah (Versi Vertex AI Firebase - Auto Model)
+-- Mencoba mengambil daftar model langsung dari endpoint Vertex AI.
+-- ===================================================================
+
+require "import"
+import "com.androlua.Http"
+import "cjson"
+import "com.androlua.LuaDialog"
+import "android.widget.LinearLayout"
+import "android.widget.Toast"
+import "android.content.Context"
+import "java.lang.System"
+import "android.widget.Switch"
+import "android.widget.Spinner"
+import "android.widget.ArrayAdapter"
+import "android.widget.TextView"
+
+local context = service
+if not context then print("Error: Service context is nil!"); return false end
+
+local PREFS_NAME = "PengaturanPenerjemah_VertexAuto_v1"
+local prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+-- Konfigurasi Tetap
+local API_KEY = "AIzaSyD6QwvrvnjU7j-R6fkOghfIVKwtvc7SmLk"
+local BASE_URL = "https://firebasevertexai.googleapis.com/v1beta"
+local PROJECT_PATH = "projects/gemmy-ai-bdc03/locations/us-central1/publishers/google/models"
+
+-- Variabel untuk menyimpan model
+local availableModels = {"gemini-1.5-flash"} -- Default aman
+local form, to, text, ltr = ...
+
+-- ===================================================================
+-- FUNGSI PENDUKUNG
+-- ===================================================================
+function cleanText(s)
+  local ok, decoded = pcall(cjson.decode, s)
+  if ok and decoded and type(decoded) == 'table' then
+    if decoded.candidates and decoded.candidates[1] and
+       decoded.candidates[1].content and decoded.candidates[1].content.parts and
+       decoded.candidates[1].content.parts[1] and decoded.candidates[1].content.parts[1].text then
+       return tostring(decoded.candidates[1].content.parts[1].text)
+    end
+    if decoded.error then return "Error Vertex AI: " .. tostring(decoded.error.message or decoded.error.code) end
+  end
+  if type(s) == 'string' and s ~= "" and not s:match("^%s*<html") then return s end
+  return "Error: Gagal memproses JSON respons server."
+end
+
+-- === FUNGSI OTOMATIS MENGAMBIL MODEL ===
+function fetchVertexModels(callback)
+  -- URL untuk mengambil daftar model
+  local url = string.format("%s/%s", BASE_URL, PROJECT_PATH)
+  
+  local headers = {
+    ["Content-Type"] = "application/json",
+    ["x-goog-api-key"] = API_KEY,
+    ["x-goog-api-client"] = "gl-kotlin/2.1.0-ai fire/16.5.0"
+  }
+
+  Http.get(url, headers, function(code, response_text)
+    if code == 200 then
+      local ok, decoded = pcall(cjson.decode, response_text)
+      if ok and decoded and decoded.models then
+        local modelList = {}
+        for _, m in ipairs(decoded.models) do
+          -- Nama model biasanya panjang: "projects/.../models/gemini-1.5-flash"
+          -- Kita perlu memotongnya agar hanya ambil nama belakangnya
+          local modelId = m.name:match("models/(.+)$")
+          if modelId then
+             -- Filter: Hanya ambil yang "generateContent" supported (bukan embedding murni)
+             -- Tapi untuk simpel, kita masukkan semua yang ada kata 'gemini'
+             if modelId:match("gemini") then
+                table.insert(modelList, modelId)
+             end
+          end
+        end
+        table.sort(modelList)
+        if #modelList > 0 then
+           callback(true, modelList)
+        else
+           callback(false, "Tidak ada model Gemini ditemukan.")
+        end
+      else
+        callback(false, "Gagal memproses daftar model.")
+      end
+    else
+      callback(false, "Gagal mengambil model. Kode: " .. code)
+    end
+  end)
+end
+
+-- ===================================================================
+-- FUNGSI UI
+-- ===================================================================
+function showResultInDialog(resultText)
+  if not context then return end
+  local resultDialog = LuaDialog(context); resultDialog.setTitle("Hasil Terjemahan"); resultDialog.setMessage(resultText); resultDialog.setPositiveButton("Tutup", nil); pcall(function() resultDialog.getWindow().setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) end); resultDialog.show()
+end
+
+function showSettingsDialog()
+  if not context then return end
+  local dialog = LuaDialog(context); dialog.setTitle("Pengaturan Vertex AI"); dialog.setCancelable(true)
+  local layout = LinearLayout(context); layout.setOrientation(LinearLayout.VERTICAL); layout.setPadding(50, 40, 50, 40)
+  
+  local infoText = TextView(context); infoText.setText("Menggunakan Google Vertex AI (Auto-Model).\nKunci API sudah tertanam."); infoText.setPadding(0, 0, 0, 20); layout.addView(infoText)
+  local modelLabel = TextView(context); modelLabel.setText("Pilih Model Gemini (memuat...):"); modelLabel.setPadding(0, 20, 0, 10); layout.addView(modelLabel)
+  local modelSpinner = Spinner(context); layout.addView(modelSpinner)
+
+  -- Panggil fungsi otomatis
+  fetchVertexModels(function(success, modelsOrError)
+    if success and #modelsOrError > 0 then
+      availableModels = modelsOrError
+      modelLabel.setText("Pilih Model (" .. #availableModels .. " tersedia):")
+      local modelAdapter = ArrayAdapter(context, android.R.layout.simple_spinner_item, availableModels)
+      modelAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+      modelSpinner.setAdapter(modelAdapter)
+      
+      local currentModel = prefs.getString("vertex_auto_model", availableModels[1])
+      local foundIndex = -1
+      for i, model in ipairs(availableModels) do if model == currentModel then foundIndex = i - 1; break end end
+      if foundIndex ~= -1 then modelSpinner.setSelection(foundIndex) else prefs.edit().putString("vertex_auto_model", availableModels[1]).apply() end
+    else
+      modelLabel.setText("Gagal memuat model (Gunakan default): " .. tostring(modelsOrError))
+      local modelAdapter = ArrayAdapter(context, android.R.layout.simple_spinner_item, availableModels)
+      modelSpinner.setAdapter(modelAdapter)
+    end
+  end)
+
+  local dialogSwitch = Switch(context); dialogSwitch.setText("Tampilkan Hasil di Dialog"); local switchParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT); switchParams.setMargins(0, 40, 0, 0); dialogSwitch.setLayoutParams(switchParams); dialogSwitch.setChecked(prefs.getBoolean("show_in_dialog", false)); layout.addView(dialogSwitch)
+  dialog.setView(layout); dialog.setNegativeButton("Tutup", nil);
+  dialog.setPositiveButton("Simpan", function()
+    if #availableModels > 0 then local selectedModel = availableModels[modelSpinner.getSelectedItemPosition() + 1]; prefs.edit().putString("vertex_auto_model", selectedModel).apply() end
+    local isChecked = dialogSwitch.isChecked(); prefs.edit().putBoolean("show_in_dialog", isChecked).apply(); Toast.makeText(context, "Pengaturan disimpan!", Toast.LENGTH_SHORT).show(); dialog.dismiss()
+  end)
+  pcall(function() dialog.getWindow().setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) end); dialog.show()
+end
+
+-- ===================================================================
+-- FUNGSI UTAMA PENERJEMAHAN
+-- ===================================================================
+function runTranslation(form, to, text, ltr)
+  if not (form and to and text and ltr and ltr.onTransResult) then print("Error: Argumen tidak lengkap."); Toast.makeText(context, "Error internal.", Toast.LENGTH_LONG):show(); return end
+
+  local modelId = prefs.getString("vertex_auto_model", availableModels[1])
+  local prompt = string.format("Peranmu adalah mesin penerjemah murni. Tugas utamamu adalah menerjemahkan teks pengguna ke bahasa dengan kode '%s'. Kembalikan HANYA teks terjemahannya saja, tanpa komentar. Teks: '%s'", to, text)
+  
+  -- URL Eksekusi
+  local url = string.format("%s/%s/%s:generateContent", BASE_URL, PROJECT_PATH, modelId)
+
+  local headers = {
+    ["Content-Type"] = "application/json",
+    ["x-goog-api-key"] = API_KEY,
+    ["x-goog-api-client"] = "gl-kotlin/2.1.0-ai fire/16.5.0"
+  }
+  local post_data = { contents = { { role = "user", parts = { { text = prompt } } } } }
+  local json_body = cjson.encode(post_data)
+  local showInDialog = prefs.getBoolean("show_in_dialog", false)
+
+  Http.post(url, json_body, headers, function(code, response_text)
+    if not (ltr and ltr.onTransResult) then print("Error: 'ltr' invalid in callback."); return end
+    local result = cleanText(response_text)
+    local isError = false
+    local errorMsg = ""
+    if type(result) == 'string' and result:match("^Error") then isError = true; errorMsg = result
+    elseif code ~= 200 then isError = true; errorMsg = "Gagal Terhubung: Kode " .. tostring(code); local cleanedError = cleanText(response_text); if type(cleanedError) == 'string' and cleanedError:match("^Error") then errorMsg = errorMsg .. "\nPesan Server: " .. cleanedError else errorMsg = errorMsg .. "\nRespons Mentah: " .. response_text end end
+    if isError then if showInDialog then showResultInDialog(errorMsg) else ltr.onTransResult(errorMsg) end
+    else if showInDialog then showResultInDialog(result) else ltr.onTransResult(result) end end
+  end)
+end
+
+-- ===================================================================
+-- LOGIKA EKSEKUSI
+-- ===================================================================
+if not context then return false end
+local DOUBLE_TAP_THRESHOLD = 1000
+local lastTapTime = prefs.getLong("last_tap_time", 0)
+local currentTime = System.currentTimeMillis()
+local timeDifference = currentTime - lastTapTime
+prefs.edit().putLong("last_tap_time", currentTime).apply()
+if timeDifference < DOUBLE_TAP_THRESHOLD then
+  showSettingsDialog()
+else
+  if ltr and ltr.onTransResult then runTranslation(form, to, text, ltr)
+  else print("Error: Argumen 'ltr' tidak valid saat eksekusi utama."); Toast.makeText(context, "Error internal.", Toast.LENGTH_LONG):show() end
+end
